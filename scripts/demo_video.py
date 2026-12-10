@@ -1,0 +1,99 @@
+"""Clean HD demo video: two eval episodes of one world side by side, no overlays.
+
+The eval videos are the policy's 224x168 cameras. This replays each episode's recorded actions in the
+sim (CPU MuJoCo is deterministic, so the motion is the same) and renders the top camera at high
+resolution instead. Plays in real time from the start until the first episode ends plus a short hold,
+capped at --seconds. Each replay is checked against the recorded run (success at the same step).
+
+  python scripts/demo_video.py --runs outputs/eval/vid15k_baseline outputs/eval/vid15k_blend10_baseline \\
+      --seed 46 --out outputs/eval/explain/seed46_demo.mp4
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import imageio.v2 as imageio
+import mujoco
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import eval_sim  # noqa: E402
+
+FPS = 30
+
+
+def replay(env, rep, seed: int, executed: np.ndarray, n: int, camera: str, h: int, w: int):
+    """Frames (n+1, h, w, 3) of the episode replayed from its reset; and the step it succeeded at, if any."""
+    eval_sim.reset(env, rep, seed)
+    sim = env.unwrapped
+    sim.model.vis.global_.offwidth = max(w, sim.model.vis.global_.offwidth)
+    sim.model.vis.global_.offheight = max(h, sim.model.vis.global_.offheight)
+    with mujoco.Renderer(sim.model, height=h, width=w) as r:
+        def shot():
+            r.update_scene(sim.data, camera=camera)
+            return r.render().copy()
+
+        frames, success_at = [shot()], None
+        for t, a in enumerate(executed[:n]):
+            _, _, terminated, truncated, info = env.step(a, render_obs=False)
+            frames.append(shot())
+            if info.get("task_success", False) and success_at is None:
+                success_at = t + 1
+            if terminated or truncated:
+                break
+    return frames, success_at
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--runs", type=Path, nargs="+", required=True, help="eval_sim run dirs, left to right")
+    ap.add_argument("--seed", type=int, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--seconds", type=float, default=10.0, help="maximum length")
+    ap.add_argument("--hold", type=float, default=1.0, help="seconds kept after the first episode ends")
+    ap.add_argument("--camera", default="top")
+    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--width", type=int, default=956)  # two sides + gap = 1920
+    ap.add_argument("--gap", type=int, default=8)
+    ap.add_argument("--replay-episode", type=Path, default=None, help="as eval_sim (mock runs only)")
+    a = ap.parse_args()
+
+    eps = []
+    for d in a.runs:
+        per = {e["seed"]: e for e in json.loads((d / "summary.json").read_text())["per_episode"]}
+        if a.seed not in per:
+            raise SystemExit(f"seed {a.seed} not in {d}")
+        with np.load(d / f"episode_{per[a.seed]['episode']}.npz") as z:
+            eps.append((d, per[a.seed], z["executed"]))
+    first_end = min(int(e["steps"]) for _, e, _ in eps)
+    n = min(first_end + int(a.hold * FPS), int(a.seconds * FPS))
+
+    env, rep = eval_sim.make_env(eval_sim.Args(replay_episode=a.replay_episode))
+    cols = []
+    for d, e, executed in eps:
+        frames, success_at = replay(env, rep, a.seed, executed, n, a.camera, a.height, a.width)
+        recorded = int(e["steps"]) if e["success"] else None
+        if recorded is not None and recorded <= n and success_at != recorded:
+            raise SystemExit(f"{d}: replay succeeded at {success_at}, the recorded run at {recorded}; not the same episode")
+        print(f"{d.name}: {'success at ' + str(recorded) if e['success'] else 'failed'} "
+              f"(replay: {success_at or 'no success'} within {n} steps)")
+        cols.append(frames)
+    env.close()
+
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    gap = np.zeros((a.height, a.gap, 3), dtype=np.uint8)
+    with imageio.get_writer(a.out, fps=FPS, macro_block_size=8, quality=9) as w:
+        for t in range(n + 1):
+            row = []
+            for frames in cols:
+                row += [frames[min(t, len(frames) - 1)], gap]
+            w.append_data(np.concatenate(row[:-1], axis=1))
+    print(f"wrote {a.out}: {(n + 1) / FPS:.1f} s, {len(cols) * a.width + (len(cols) - 1) * a.gap}x{a.height}")
+
+
+if __name__ == "__main__":
+    main()
