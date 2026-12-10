@@ -11,6 +11,9 @@ Inputs are two eval_sim.py runs made with --save-video on the same world (eval_s
   python scripts/explain_video.py --left "Plain pi0.5=outputs/eval/vid15k_baseline" \\
       --right "pi0.5 + blend 10=outputs/eval/vid15k_blend10_baseline" --seed 46 \\
       --out outputs/eval/explain/seed46_plain_vs_blend10.mp4
+
+--short makes a ~10 s 1280x720 clip for social media instead: one caption line, the main camera and the
+speed graph per side, real time until the first side ends, then a 1.5 s hold on the result. No cards.
 """
 
 from __future__ import annotations
@@ -132,6 +135,56 @@ def column(run: Run, t: int, y_max: float) -> Image.Image:
     return col
 
 
+def short_clip(runs: list[Run], seed: int, out: Path, caption: str, y_max: float, hold: float = 1.5) -> None:
+    W, H, gap, cap_h, name_h = 1280, 720, 16, 72, 44
+    cw = (W - gap) // 2
+    cam_h = cw * CAM_H // CAM_W
+    plot_h = H - cap_h - name_h - cam_h
+    end_t = min(r.steps for r in runs)
+    with imageio.get_writer(out, fps=FPS, macro_block_size=16, quality=8) as w:
+        for t in range(end_t + int(hold * FPS)):
+            frame = Image.new("RGB", (W, H), BG)
+            d = ImageDraw.Draw(frame)
+            d.text((W // 2, cap_h // 2), caption, fill=TEXT, font=font(26, bold=True), anchor="mm")
+            for i, r in enumerate(runs):
+                x0 = i * (cw + gap)
+                done = t >= r.steps
+                k = min(t, len(r.frames) - 1)
+                bar = (GREEN if r.success else RED) if done else PANEL
+                d.rectangle((x0, cap_h, x0 + cw, cap_h + name_h), fill=bar)
+                d.text((x0 + 12, cap_h + name_h // 2), r.name, fill=TEXT, font=font(22, bold=True), anchor="lm")
+                d.text((x0 + cw - 12, cap_h + name_h // 2), r.verdict() if done else f"{min(t, end_t) / FPS:4.1f} s",
+                       fill=TEXT, font=font(20, bold=done), anchor="rm")
+                frame.paste(r.frames[k][0].resize((cw, cam_h), Image.BILINEAR), (x0, cap_h + name_h))
+                if t >= end_t and not done:  # the other side is still going: say so on the hold
+                    d.text((x0 + cw // 2, cap_h + name_h + cam_h // 2), "still trying...", fill=TEXT,
+                           font=font(40, bold=True), anchor="mm", stroke_width=3, stroke_fill=(0, 0, 0))
+                elif done:
+                    d.text((x0 + cw // 2, cap_h + name_h + cam_h // 2), "SUCCESS" if r.success else "FAILED",
+                           fill=GREEN if r.success else RED, font=font(56, bold=True), anchor="mm",
+                           stroke_width=4, stroke_fill=(0, 0, 0))
+                # speed graph, last WINDOW steps, re-plan ticks
+                y0 = cap_h + name_h + cam_h
+                d.rectangle((x0, y0, x0 + cw, H), fill=PANEL)
+                d.text((x0 + 10, y0 + 5), "arm speed command", fill=DIM, font=font(14))
+                d.text((x0 + cw - 10, y0 + 5), "| re-plan", fill=ORANGE, font=font(14), anchor="ra")
+                px0, px1, py0, py1 = x0 + 8, x0 + cw - 8, y0 + 24, H - 6
+                e = min(t, r.steps, end_t)
+                st = max(0, e - WINDOW)
+
+                def xs(s: int, e=e, px0=px0, px1=px1) -> float:
+                    return px0 + (s - (e - WINDOW)) / WINDOW * (px1 - px0)
+
+                for s in r.switches:
+                    if st < s <= e:
+                        d.line((xs(s), py0, xs(s), py1), fill=ORANGE, width=1)
+                if e - st >= 2:
+                    v = np.clip(r.speed[st:e] / y_max, 0, 1)
+                    d.line([(xs(st + j), py1 - vj * (py1 - py0)) for j, vj in enumerate(v)], fill=BLUE, width=3)
+            w.append_data(np.asarray(frame))
+    print(f"wrote {out}  ({(end_t + int(hold * FPS)) / FPS:.1f} s)")
+
+
 def card(size: tuple[int, int], title: str, lines: list[tuple[str, tuple]]) -> np.ndarray:
     img = Image.new("RGB", size, BG)
     d = ImageDraw.Draw(img)
@@ -158,10 +211,17 @@ def main() -> None:
         "The graph under each video is how fast the arms are told to move; orange ticks are re-plans.",
     ], help="title-card lines")
     ap.add_argument("--note", default="", help="extra line for the end card (e.g. results over many worlds)")
+    ap.add_argument("--short", action="store_true", help="~10 s 1280x720 clip: caption, main camera, graph")
+    ap.add_argument("--caption", default="Same robot policy, same scene. Left: raw action chunks. "
+                    "Right: chunks blended.", help="--short: the line on top")
     a = ap.parse_args()
 
     runs = [Run(a.left, a.seed), Run(a.right, a.seed)]
     y_max = float(np.percentile(np.concatenate([r.speed for r in runs]), 99.5)) or 1.0
+    if a.short:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        short_clip(runs, a.seed, a.out, a.caption, y_max)
+        return
     width = 2 * COL_W + GAP
     height = HEADER_H + STATUS_H + TOP_H + WRIST_H + PLOT_H
     width, height = width + (-width) % 16, height + (-height) % 16
