@@ -8,6 +8,8 @@
 #   CKPT=outputs/train/pi05_inhand_lora/checkpoints/006000/pretrained_model N=10 bash scripts/run_eval.sh
 #   CKPT=... REPO_ID=abc_easy EVAL_ARGS="--categories can whisk --sides left" bash scripts/run_eval.sh
 #   EVAL_ARGS="--save-video" NAME=videos N=10 bash scripts/run_eval.sh   # extra eval_sim.py flags
+#   SERVER_ARGS="--rtc-horizon 10" NAME=rtc10 bash scripts/run_eval.sh   # extra serve_pi05.py flags (here RTC,
+#     scripts/rtc_pi05.py); NAME must carry them, the run tags do not
 #   SCALES="none 1" NAME=vid EVAL_ARGS="--seeds 3 17 --save-video" bash scripts/run_eval.sh   # chosen worlds on video,
 #     then: python scripts/side_by_side.py --run baseline=outputs/eval/vid_baseline --run acg=outputs/eval/vid_lambda1_keepprefix --out ...
 #
@@ -21,6 +23,7 @@ NAME=${NAME:-$(basename "$(dirname "$(readlink -f "$CKPT")")")}  # step number o
 SCALES=${SCALES:-none}
 N=${N:-50}
 EVAL_ARGS=${EVAL_ARGS:-}
+SERVER_ARGS=${SERVER_ARGS:-}
 ACG_LAYERS=${ACG_LAYERS:-half}  # action-expert layers ACG perturbs (see scripts/acg_pi05.py)
 NUM_STEPS=${NUM_STEPS:-}  # denoising steps; empty = the checkpoint's own (10)
 steps=()
@@ -44,7 +47,9 @@ for s in $SCALES; do
   if [ -n "$NUM_STEPS" ]; then tag=${tag}_steps$NUM_STEPS; fi
   if [ -f "outputs/eval/$tag/summary.json" ]; then echo "== $tag: already done"; continue; fi
   echo "== $tag: serving $CKPT ${acg[*]}"
-  python scripts/serve_pi05.py --checkpoint "$CKPT" --repo-id "$REPO_ID" --port "$PORT" "${acg[@]}" "${steps[@]}" > "outputs/eval/$tag.server.log" 2>&1 &
+  # shellcheck disable=SC2086  # SERVER_ARGS is a list of flags
+  python scripts/serve_pi05.py --checkpoint "$CKPT" --repo-id "$REPO_ID" --port "$PORT" "${acg[@]}" "${steps[@]}" $SERVER_ARGS \
+    > "outputs/eval/$tag.server.log" 2>&1 &
   SERVER=$!
   until grep -q "pi05 server" "outputs/eval/$tag.server.log"; do
     kill -0 "$SERVER" 2>/dev/null || { echo "server died:"; tail -20 "outputs/eval/$tag.server.log"; exit 1; }

@@ -13,6 +13,12 @@ Usage:
   python scripts/serve_pi05.py --checkpoint outputs/train/pi05_inhand_lora/checkpoints/last/pretrained_model
   python scripts/serve_pi05.py --checkpoint ... --acg-scale 2.0
   python scripts/serve_pi05.py --checkpoint ... --acg-scale 0.25 --acg-layers 15-17
+  python scripts/serve_pi05.py --checkpoint ... --rtc-horizon 10                  # RTC, scripts/rtc_pi05.py
+  python scripts/serve_pi05.py --checkpoint ... --rtc-horizon 10 --rtc-vjp        # RTC with the paper's VJP
+
+With RTC the server remembers the last chunk it sent and, from the next request's frame_index, how much
+of it was executed; that unexecuted rest guides the new chunk. frame_index not after the last one (a new
+episode) starts fresh, so one server serves a whole eval_sim run unchanged.
 """
 
 from __future__ import annotations
@@ -47,6 +53,20 @@ class Args:
     """Action-expert layers ACG perturbs: "half" (last half), "all", or a range like "15-17"."""
     num_steps: int | None = None
     """Flow-matching denoising steps (default: the checkpoint's, 10)."""
+    rtc_horizon: int | None = None
+    """RTC (scripts/rtc_pi05.py): guide this many first steps of each new chunk toward the previous chunk's
+    unexecuted plan; None = off. Read it with --rtc-schedule: LINEAR 10 weighs the old plan like
+    eval_sim --blend-steps 10, EXP 10 is a much shorter fade."""
+    rtc_beta: float = 5.0
+    """RTC maximum guidance weight (paper: 5). Identity mode overshoots above num_steps."""
+    rtc_schedule: str = "EXP"
+    """RTC soft-mask shape over the horizon: EXP (paper) or LINEAR (LeRobot's default)."""
+    rtc_vjp: bool = False
+    """RTC correction through the model (the paper's vector-Jacobian product; one backward pass per step)
+    instead of LeRobot's identity-Jacobian shortcut."""
+    rtc_delay: int = 0
+    """RTC frozen prefix: actions that run while the model infers (0 in the synchronous sim). 1 pins each
+    new chunk's first action to the old plan."""
     seed: int = 0
     device: str = "cuda"
     host: str = "0.0.0.0"
@@ -103,18 +123,34 @@ class Pi05Server:
 
             layers = acg_pi05.parse_layers(args.acg_layers, acg_pi05.find_pi05_model(self.policy))
             acg_pi05.set_acg_scale(self.policy, args.acg_scale, layers, args.acg_keep_prefix)
+        self.args = args
+        self.memory = None
+        if args.rtc_horizon is not None:
+            import rtc_pi05
+
+            rtc_pi05.set_rtc(self.policy, args.rtc_horizon, args.rtc_beta, args.rtc_schedule, args.rtc_vjp)
+            self.memory = rtc_pi05.ChunkMemory()
         torch.manual_seed(args.seed)
 
-    @torch.inference_mode()
     def infer(self, obs: dict) -> dict:
-        batch = {
-            key: torch.from_numpy(np.asarray(obs["images"][cam])).permute(2, 0, 1).float() / 255.0
-            for cam, key in CAMERA_KEYS.items()
-        }
-        batch["observation.state"] = torch.as_tensor(np.asarray(obs["state"], dtype=np.float32))
-        batch["task"] = obs["prompt"]
-        actions = self.post(self.policy.predict_action_chunk(self.pre(batch)))
-        return {"actions": actions.float().cpu().numpy()[0]}
+        # RTC guidance uses autograd, which inference_mode forbids even inside enable_grad.
+        with torch.no_grad() if self.memory is not None else torch.inference_mode():
+            batch = {
+                key: torch.from_numpy(np.asarray(obs["images"][cam])).permute(2, 0, 1).float() / 255.0
+                for cam, key in CAMERA_KEYS.items()
+            }
+            batch["observation.state"] = torch.as_tensor(np.asarray(obs["state"], dtype=np.float32))
+            batch["task"] = obs["prompt"]
+            kwargs = {}
+            if self.memory is not None:
+                frame = int(obs.get("frame_index", 0))
+                kwargs = dict(prev_chunk_left_over=self.memory.leftover(frame),
+                              inference_delay=self.args.rtc_delay, execution_horizon=self.args.rtc_horizon)
+            chunk = self.policy.predict_action_chunk(self.pre(batch), **kwargs)
+            if self.memory is not None:
+                self.memory.store(chunk, frame)
+            actions = self.post(chunk)
+            return {"actions": actions.float().cpu().numpy()[0]}
 
 
 async def serve(args: Args) -> None:
@@ -140,6 +176,9 @@ async def serve(args: Args) -> None:
         "acg_layers": args.acg_layers if args.acg_scale is not None else None,
         "acg_keep_prefix": args.acg_keep_prefix if args.acg_scale is not None else None,
         "num_steps": server.cfg.num_inference_steps,
+        "rtc": None if args.rtc_horizon is None else {
+            "horizon": args.rtc_horizon, "beta": args.rtc_beta, "schedule": args.rtc_schedule,
+            "vjp": args.rtc_vjp, "delay": args.rtc_delay},
         "state_dim": 14,
     }
 
@@ -152,7 +191,11 @@ async def serve(args: Args) -> None:
             await websocket.send(packer.pack(action))
 
     async with ws_server.serve(handler, args.host, args.port, compression=None, max_size=None) as ws:
-        print(f"pi05 server (acg_scale={args.acg_scale}, layers={args.acg_layers}) on ws://{args.host}:{args.port}", flush=True)
+        rtc = "off" if args.rtc_horizon is None else (
+            f"horizon={args.rtc_horizon} beta={args.rtc_beta} {args.rtc_schedule} "
+            f"{'vjp' if args.rtc_vjp else 'identity'} delay={args.rtc_delay}")
+        print(f"pi05 server (acg_scale={args.acg_scale}, layers={args.acg_layers}, rtc={rtc}) "
+              f"on ws://{args.host}:{args.port}", flush=True)
         await ws.serve_forever()
 
 
