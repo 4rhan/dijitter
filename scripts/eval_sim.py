@@ -68,6 +68,10 @@ class Args:
     blend_steps: int = 0
     """Crossfade from the previous chunk's plan to the new chunk over this many actions after a switch
     (0 = off, at most execute_steps). Needs no extra inference."""
+    blend_grippers: bool = True
+    """Crossfade the gripper commands too. False: blend only the arm joints and take the new chunk's
+    gripper as is, so a planned grasp or release is not averaged with the old plan's (a half-open
+    gripper does not let go)."""
     max_steps: int = 1200
     """Per-episode cap on executed actions (30 Hz; demos are ~400-550 steps)."""
     retry_after: int = 0
@@ -224,13 +228,21 @@ def select_seeds(env, args: Args) -> list[int]:
     return seeds
 
 
-def blended_action(chunk: np.ndarray, i: int, prev: np.ndarray | None, used: int, blend_steps: int) -> np.ndarray:
-    """Action i of `chunk`, smoothstep-faded in from what `prev` planned for this moment (its action used + i)."""
+GRIPPERS = [6, 13]  # gripper dims of the 14-D action (left, right)
+
+
+def blended_action(chunk: np.ndarray, i: int, prev: np.ndarray | None, used: int, blend_steps: int,
+                   blend_grippers: bool = True) -> np.ndarray:
+    """Action i of `chunk`, smoothstep-faded in from what `prev` planned for this moment (its action used + i).
+    blend_grippers=False keeps the new chunk's gripper commands unblended."""
     if prev is None or i >= blend_steps or used + i >= len(prev):
         return chunk[i]
     x = (i + 1) / (blend_steps + 1)
     w = x * x * (3 - 2 * x)
-    return (1 - w) * prev[used + i] + w * chunk[i]
+    out = (1 - w) * prev[used + i] + w * chunk[i]
+    if not blend_grippers:
+        out[GRIPPERS] = chunk[i][GRIPPERS]
+    return out
 
 
 def home_actions(start: np.ndarray, home: np.ndarray, steps: int) -> np.ndarray:
@@ -285,7 +297,7 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
         n = min(args.execute_steps, len(chunk), args.max_steps - t)
         for i in range(n):
             last = i == n - 1
-            action = blended_action(chunk, i, prev_chunk, prev_used, args.blend_steps)
+            action = blended_action(chunk, i, prev_chunk, prev_used, args.blend_steps, args.blend_grippers)
             step_obs, _, terminated, truncated, info = env.step(action, render_obs=last or args.save_video)
             executed.append(action)
             states.append(np.asarray(env.get_state(), dtype=np.float32))
