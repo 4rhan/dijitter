@@ -24,6 +24,7 @@ Usage:
   python scripts/eval_sim.py --categories can whisk --sides left --tag easy   # only worlds with these objects/sides
   python scripts/eval_sim.py --seeds 3 17 42 --save-video --tag vid_baseline   # exactly these worlds, with video
   python scripts/eval_sim.py --retry-after 600 --tag retry600   # time-only retry: see Args.retry_after
+  python scripts/eval_sim.py --pace-threshold 0.12 --tag pace     # PACE horizons (scripts/pace.py calibrate)
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ import tyro
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from abc_to_lerobot import REPO  # noqa: E402
 from metrics import chunk_metrics, executed_jerk_split, trajectory_metrics  # noqa: E402
+import pace  # noqa: E402
 
 ABC = REPO / "third_party" / "abc"
 sys.path.insert(0, str(ABC))
@@ -68,7 +70,13 @@ class Args:
     sides: tuple[str, ...] = ()
     """Only run worlds whose object starts on these sides, left and/or right (empty = both)."""
     execute_steps: int = 25
-    """Actions executed from each predicted chunk before re-querying (π0.5 predicts 50)."""
+    """Actions executed from each predicted chunk before re-querying (π0.5 predicts 50). Ignored with PACE."""
+    pace_threshold: float = 0.0
+    """PACE (scripts/pace.py, arXiv 2606.00537): > 0 executes each chunk up to its first joint-speed
+    valley whose contrast reaches this threshold (delta_T from `python scripts/pace.py calibrate`), else
+    up to --pace-max actions. 0 = off (fixed --execute-steps). The paper runs it without blending."""
+    pace_max: int = pace.H_MAX
+    """PACE's H_max: actions executed when the chunk has no accepted valley (paper: 50, the full chunk)."""
     blend_steps: int = 0
     """Crossfade from the previous chunk's plan to the new chunk over this many actions after a switch
     (0 = off, at most execute_steps). Needs no extra inference."""
@@ -272,7 +280,7 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
     if viewer is not None:
         viewer.show(env, f"seed {seed}: starting")
     home = np.asarray(env.get_state(), dtype=np.float32)  # this episode's start pose, grippers open
-    chunks, chunk_frames, latency_ms, infer_ms = [], [], [], []
+    chunks, chunk_frames, horizons, latency_ms, infer_ms = [], [], [], [], []
     executed, states, frames = [], [], []
     success, truncated, t = False, False, 0
     prev_chunk, prev_used = None, 0
@@ -312,7 +320,9 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
         chunks.append(chunk)
         chunk_frames.append(t)
 
-        n = min(args.execute_steps, len(chunk), args.max_steps - t)
+        h = pace.horizon(chunk, args.pace_threshold, args.pace_max) if args.pace_threshold > 0 else args.execute_steps
+        horizons.append(min(h, len(chunk)))
+        n = min(h, len(chunk), args.max_steps - t)
         for i in range(n):
             last = i == n - 1
             action = blended_action(chunk, i, prev_chunk, prev_used, args.blend_steps, args.blend_grippers)
@@ -347,6 +357,7 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
         "steps": t,
         "chunks": np.stack(chunks),
         "chunk_frames": np.asarray(chunk_frames),
+        "horizons": np.asarray(horizons, dtype=np.int64),
         "executed": np.stack(executed),
         "states": np.stack(states),
         "latency_ms": np.asarray(latency_ms),
@@ -367,7 +378,7 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
 def main(args: Args) -> None:
     from openpi_client import websocket_client_policy
 
-    if args.blend_steps > args.execute_steps:
+    if args.blend_steps > args.execute_steps and args.pace_threshold <= 0:
         raise SystemExit(f"--blend-steps {args.blend_steps} is more than --execute-steps {args.execute_steps}")
     if args.save_rollouts and args.retry_after:
         raise SystemExit("--save-rollouts with --retry-after would record the glides home as behaviour to imitate")
@@ -401,13 +412,14 @@ def main(args: Args) -> None:
                 "latency_ms_mean": float(r["latency_ms"].mean()),
                 "infer_ms_mean": float(np.nanmean(r["infer_ms"])) if np.isfinite(r["infer_ms"]).any() else None,
                 **trajectory_metrics(r["executed"], r["states"]),
-                **chunk_metrics(r["chunks"], args.execute_steps),
+                "horizon_mean": float(r["horizons"].mean()),
+                **chunk_metrics(r["chunks"], r["horizons"]),
                 **executed_jerk_split(r["executed"], r["chunk_frames"]),
             }
             per_episode.append(m)
             np.savez_compressed(out / f"episode_{k}.npz", **{key: r[key] for key in
-                                ("chunks", "chunk_frames", "executed", "states", "latency_ms", "infer_ms",
-                                 "retry_frames")})
+                                ("chunks", "chunk_frames", "horizons", "executed", "states", "latency_ms",
+                                 "infer_ms", "retry_frames")})
             if r["rollout"] is not None:
                 np.savez_compressed(out / f"rollout_{k}.npz", **r["rollout"], seed=seed)
             if args.save_video and r["frames"]:
@@ -416,12 +428,12 @@ def main(args: Args) -> None:
                 imageio.mimsave(out / f"episode_{k}.mp4", r["frames"], fps=30)
             retry = f" retries={m['retries']} success_attempt={m['success_attempt']}" if args.retry_after else ""
             print(f"[{k + 1}/{args.num_episodes}] seed={seed} success={m['success']} steps={m['steps']}{retry} "
-                  f"latency={m['latency_ms_mean']:.0f}ms jerk={m['jerk_rms']:.2f} atv={m['atv']:.5f} "
+                  f"horizon={m['horizon_mean']:.1f} latency={m['latency_ms_mean']:.0f}ms jerk={m['jerk_rms']:.2f} atv={m['atv']:.5f} "
                   f"switch={m.get('switch_jump', float('nan')):.4f}", flush=True)
     finally:
         env.close()
 
-    keys = ("latency_ms_mean", "jerk_rms", "atv", "intra_jerk_rms", "intra_atv", "switch_jump",
+    keys = ("horizon_mean", "latency_ms_mean", "jerk_rms", "atv", "intra_jerk_rms", "intra_atv", "switch_jump",
             "exec_jerk_rms", "exec_jerk_inside", "exec_jerk_switch")
     summary = {
         "tag": args.tag,
@@ -437,7 +449,7 @@ def main(args: Args) -> None:
         print(f"\n{args.tag}: first attempt {summary['success_first_attempt']:.0%}, after retry "
               f"{summary['success_rate'] - summary['success_first_attempt']:+.0%}")
     print(f"\n{args.tag}: success {summary['success_rate']:.0%} over {len(per_episode)} episodes | "
-          f"latency {summary['latency_ms_mean']:.0f} ms | JerkRMS {summary['jerk_rms']:.2f} | "
+          f"horizon {summary['horizon_mean']:.1f} | latency {summary['latency_ms_mean']:.0f} ms | JerkRMS {summary['jerk_rms']:.2f} | "
           f"ATV {summary['atv']:.5f} | switch jump {summary['switch_jump']:.4f}  -> {out}")
 
 

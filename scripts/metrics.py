@@ -56,12 +56,13 @@ def trajectory_metrics(actions: np.ndarray, states: np.ndarray, fps: float = FPS
 
 
 def chunk_metrics(
-    chunks: np.ndarray, executed_steps: int, include_grippers: bool = False, fps: float = FPS
+    chunks: np.ndarray, executed_steps, include_grippers: bool = False, fps: float = FPS
 ) -> dict[str, float]:
     """Our own diagnostic, not a paper metric: smoothness of a policy's predicted action chunks.
 
     chunks: (N, H, D), the full chunk predicted at each inference call, in call order.
-    executed_steps: how many actions of each chunk were executed before the next call.
+    executed_steps: how many actions of each chunk were executed before the next call: one int, or one
+                    per chunk (N,) when the horizon varies (PACE).
 
     intra_*: JerkRMS / ATV inside each predicted chunk (what ACG targets), averaged over chunks.
     switch_jump: mean |first action of chunk k+1 - action it replaces in chunk k|, i.e. the
@@ -72,8 +73,11 @@ def chunk_metrics(
         "intra_jerk_rms": float(np.mean([jerk_rms(x, fps) for x in c])),
         "intra_atv": float(np.mean([atv(x) for x in c])),
     }
-    if len(c) > 1 and executed_steps < c.shape[1]:
-        out["switch_jump"] = float(np.abs(c[1:, 0] - c[:-1, executed_steps]).mean())
+    steps = np.broadcast_to(np.asarray(executed_steps, dtype=np.int64), (len(c),))[:-1]
+    cut = steps < c.shape[1]  # a chunk run to its end has no planned action to jump from
+    if len(c) > 1 and cut.any():
+        k = np.flatnonzero(cut)
+        out["switch_jump"] = float(np.abs(c[k + 1, 0] - c[k, steps[k]]).mean())
     return out
 
 
