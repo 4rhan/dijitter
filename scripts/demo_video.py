@@ -5,6 +5,10 @@ sim (CPU MuJoCo is deterministic, so the motion is the same) and renders the top
 resolution instead. Plays in real time from the start until the first episode ends plus a short hold,
 capped at --seconds. Each replay is checked against the recorded run (success at the same step).
 
+--flash-jerk THR flashes a red border on a side whenever its commanded arm jerk (third difference of
+the executed arm actions, rad/s^3, norm over the 12 arm joints) exceeds THR: the same fixed threshold on
+both sides. On seed 46 the raw run's re-plans reach 5,200-11,400 and the blended run never exceeds 2,100.
+
   python scripts/demo_video.py --runs outputs/eval/vid15k_baseline outputs/eval/vid15k_blend10_baseline \\
       --seed 46 --out outputs/eval/explain/seed46_demo.mp4
 """
@@ -24,6 +28,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_sim  # noqa: E402
 
 FPS = 30
+ARM = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]
+
+
+def jerk_flash(executed: np.ndarray, n: int, thr: float, decay: float = 0.7) -> np.ndarray:
+    """(n+1,) border intensity per video frame: 1 on frames whose action ends a jerk sample above thr,
+    fading by `decay` per frame. Frame t+1 shows the state after action t; a jerk sample i spans actions
+    i..i+3, so it lights frame i+4 (the frame of the jolt itself)."""
+    j = np.linalg.norm(np.diff(executed[:, ARM].astype(np.float64), n=3, axis=0), axis=1) * FPS**3
+    hit = np.zeros(n + 1, dtype=bool)
+    for i in np.flatnonzero(j > thr):
+        if i + 4 <= n:
+            hit[i + 4] = True
+    out, level = np.zeros(n + 1), 0.0
+    for t in range(n + 1):
+        level = 1.0 if hit[t] else level * decay
+        out[t] = level
+    return out
+
+
+def with_border(frame: np.ndarray, level: float, px: int = 14, color=(235, 40, 40)) -> np.ndarray:
+    if level < 0.03:
+        return frame
+    f = frame.astype(np.float32)
+    mask = np.zeros(frame.shape[:2], dtype=bool)
+    mask[:px], mask[-px:], mask[:, :px], mask[:, -px:] = True, True, True, True
+    f[mask] = (1 - level) * f[mask] + level * np.asarray(color, dtype=np.float32)
+    return f.astype(np.uint8)
 
 
 def replay(env, rep, seed: int, executed: np.ndarray, n: int, camera: str, h: int, w: int):
@@ -60,6 +91,8 @@ def main() -> None:
     ap.add_argument("--width", type=int, default=956)  # two sides + gap = 1920
     ap.add_argument("--gap", type=int, default=8)
     ap.add_argument("--replay-episode", type=Path, default=None, help="as eval_sim (mock runs only)")
+    ap.add_argument("--flash-jerk", type=float, default=0.0,
+                    help="red border flash when commanded arm jerk exceeds this (rad/s^3; 0 = off; 3000 suits seed 46)")
     a = ap.parse_args()
 
     eps = []
@@ -73,7 +106,7 @@ def main() -> None:
     n = min(first_end + int(a.hold * FPS), int(a.seconds * FPS))
 
     env, rep = eval_sim.make_env(eval_sim.Args(replay_episode=a.replay_episode))
-    cols = []
+    cols, flashes = [], []
     for d, e, executed in eps:
         frames, success_at = replay(env, rep, a.seed, executed, n, a.camera, a.height, a.width)
         recorded = int(e["steps"]) if e["success"] else None
@@ -82,6 +115,9 @@ def main() -> None:
         print(f"{d.name}: {'success at ' + str(recorded) if e['success'] else 'failed'} "
               f"(replay: {success_at or 'no success'} within {n} steps)")
         cols.append(frames)
+        flashes.append(jerk_flash(executed, n, a.flash_jerk) if a.flash_jerk > 0 else np.zeros(n + 1))
+        if a.flash_jerk > 0:
+            print(f"  {int((flashes[-1] == 1).sum())} frames flash (jerk > {a.flash_jerk:g})")
     env.close()
 
     a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -89,8 +125,8 @@ def main() -> None:
     with imageio.get_writer(a.out, fps=FPS, macro_block_size=8, quality=9) as w:
         for t in range(n + 1):
             row = []
-            for frames in cols:
-                row += [frames[min(t, len(frames) - 1)], gap]
+            for frames, flash in zip(cols, flashes, strict=True):
+                row += [with_border(frames[min(t, len(frames) - 1)], flash[t]), gap]
             w.append_data(np.concatenate(row[:-1], axis=1))
     print(f"wrote {a.out}: {(n + 1) / FPS:.1f} s, {len(cols) * a.width + (len(cols) - 1) * a.gap}x{a.height}")
 
