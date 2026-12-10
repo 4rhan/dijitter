@@ -19,6 +19,7 @@ Usage:
   python scripts/eval_sim.py --viser --tag watch --num-episodes 3   # live 3D view at http://<host>:8080, real time
   python scripts/eval_sim.py --categories can whisk --sides left --tag easy   # only worlds with these objects/sides
   python scripts/eval_sim.py --seeds 3 17 42 --save-video --tag vid_baseline   # exactly these worlds, with video
+  python scripts/eval_sim.py --retry-after 600 --tag retry600   # time-only retry: see Args.retry_after
 """
 
 from __future__ import annotations
@@ -69,6 +70,14 @@ class Args:
     (0 = off, at most execute_steps). Needs no extra inference."""
     max_steps: int = 1200
     """Per-episode cap on executed actions (30 Hz; demos are ~400-550 steps)."""
+    retry_after: int = 0
+    """Time-only retry (0 = off): an attempt still running after this many actions is abandoned, the
+    arms glide back to the episode's start pose (grippers open) and the policy starts afresh, inside
+    the same max_steps budget. The trigger is elapsed time only, never the task's success check, so
+    results are comparable with runs without retry only when reported as "+ retry"."""
+    retry_home_steps: int = 60
+    """Actions spent gliding home (smoothstep from the last command to the start pose)."""
+    max_retries: int = 1
     camera_height: int = 168
     camera_width: int = 224
     replay_episode: Path | None = None
@@ -224,15 +233,47 @@ def blended_action(chunk: np.ndarray, i: int, prev: np.ndarray | None, used: int
     return (1 - w) * prev[used + i] + w * chunk[i]
 
 
+def home_actions(start: np.ndarray, home: np.ndarray, steps: int) -> np.ndarray:
+    """(steps, D) commands gliding from `start` to `home` along a smoothstep, ending exactly at home."""
+    x = np.arange(1, steps + 1, dtype=np.float32) / steps
+    w = (x * x * (3 - 2 * x))[:, None]
+    return ((1 - w) * start + w * home).astype(np.float32)
+
+
 def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer | None = None):
     obs = reset(env, replay, seed)
     if viewer is not None:
         viewer.show(env, f"seed {seed}: starting")
+    home = np.asarray(env.get_state(), dtype=np.float32)  # this episode's start pose, grippers open
     chunks, chunk_frames, latency_ms, infer_ms = [], [], [], []
     executed, states, frames = [], [], []
     success, truncated, t = False, False, 0
     prev_chunk, prev_used = None, 0
+    attempt_start, retry_frames, success_attempt = 0, [], None
     while t < args.max_steps and not success:
+        if (args.retry_after and len(retry_frames) < args.max_retries and executed
+                and t - attempt_start >= args.retry_after):
+            retry_frames.append(t)
+            for action in home_actions(executed[-1], home, args.retry_home_steps):
+                step_obs, _, terminated, truncated, info = env.step(action, render_obs=args.save_video)
+                executed.append(action)
+                states.append(np.asarray(env.get_state(), dtype=np.float32))
+                if viewer is not None:
+                    viewer.show(env, f"seed {seed}: retry {len(retry_frames)}, going home")
+                if args.save_video and step_obs is not None:
+                    frames.append(np.concatenate([step_obs["images"][c].transpose(1, 2, 0) for c in CAMERAS], axis=1))
+                t += 1
+                if info.get("task_success", False):
+                    success = True
+                if terminated or truncated or success or t >= args.max_steps:
+                    break
+            if truncated or success or t >= args.max_steps:
+                if success:
+                    success_attempt = len(retry_frames)
+                break
+            obs = env.get_obs()
+            prev_chunk, prev_used = None, 0  # the old plan is not blended into the new attempt
+            attempt_start = t
         t0 = time.perf_counter()
         resp = policy.infer(to_request(obs, args.prompt, t))
         latency_ms.append((time.perf_counter() - t0) * 1000)
@@ -258,6 +299,7 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
             t += 1
             if info.get("task_success", False):
                 success = True
+                success_attempt = len(retry_frames)
             if terminated or truncated:
                 if step_obs is None:
                     obs = env.get_obs()
@@ -276,6 +318,8 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
         "latency_ms": np.asarray(latency_ms),
         "infer_ms": np.asarray(infer_ms),
         "frames": frames,
+        "retry_frames": np.asarray(retry_frames, dtype=np.int64),
+        "success_attempt": success_attempt,
     }
 
 
@@ -284,6 +328,9 @@ def main(args: Args) -> None:
 
     if args.blend_steps > args.execute_steps:
         raise SystemExit(f"--blend-steps {args.blend_steps} is more than --execute-steps {args.execute_steps}")
+    if args.retry_after and args.retry_after + args.retry_home_steps >= args.max_steps:
+        raise SystemExit(f"--retry-after {args.retry_after} + --retry-home-steps {args.retry_home_steps} leaves no "
+                         f"time for a second attempt within --max-steps {args.max_steps}")
 
     out = args.out / args.tag
     out.mkdir(parents=True, exist_ok=True)
@@ -306,6 +353,8 @@ def main(args: Args) -> None:
                 "seed": seed,
                 "success": r["success"],
                 "steps": r["steps"],
+                "retries": int(len(r["retry_frames"])),
+                "success_attempt": r["success_attempt"],
                 "latency_ms_mean": float(r["latency_ms"].mean()),
                 "infer_ms_mean": float(np.nanmean(r["infer_ms"])) if np.isfinite(r["infer_ms"]).any() else None,
                 **trajectory_metrics(r["executed"], r["states"]),
@@ -314,12 +363,14 @@ def main(args: Args) -> None:
             }
             per_episode.append(m)
             np.savez_compressed(out / f"episode_{k}.npz", **{key: r[key] for key in
-                                ("chunks", "chunk_frames", "executed", "states", "latency_ms", "infer_ms")})
+                                ("chunks", "chunk_frames", "executed", "states", "latency_ms", "infer_ms",
+                                 "retry_frames")})
             if args.save_video and r["frames"]:
                 import imageio.v2 as imageio
 
                 imageio.mimsave(out / f"episode_{k}.mp4", r["frames"], fps=30)
-            print(f"[{k + 1}/{args.num_episodes}] seed={seed} success={m['success']} steps={m['steps']} "
+            retry = f" retries={m['retries']} success_attempt={m['success_attempt']}" if args.retry_after else ""
+            print(f"[{k + 1}/{args.num_episodes}] seed={seed} success={m['success']} steps={m['steps']}{retry} "
                   f"latency={m['latency_ms_mean']:.0f}ms jerk={m['jerk_rms']:.2f} atv={m['atv']:.5f} "
                   f"switch={m.get('switch_jump', float('nan')):.4f}", flush=True)
     finally:
@@ -331,11 +382,15 @@ def main(args: Args) -> None:
         "tag": args.tag,
         "episodes": len(per_episode),
         "success_rate": float(np.mean([m["success"] for m in per_episode])),
+        "success_first_attempt": float(np.mean([m["success_attempt"] == 0 for m in per_episode])),
         **{f"{key}": float(np.nanmean([m.get(key, np.nan) for m in per_episode])) for key in keys},
         "args": {k: str(v) for k, v in dataclasses.asdict(args).items()},
         "per_episode": per_episode,
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    if args.retry_after:
+        print(f"\n{args.tag}: first attempt {summary['success_first_attempt']:.0%}, after retry "
+              f"{summary['success_rate'] - summary['success_first_attempt']:+.0%}")
     print(f"\n{args.tag}: success {summary['success_rate']:.0%} over {len(per_episode)} episodes | "
           f"latency {summary['latency_ms_mean']:.0f} ms | JerkRMS {summary['jerk_rms']:.2f} | "
           f"ATV {summary['atv']:.5f} | switch jump {summary['switch_jump']:.4f}  -> {out}")
