@@ -26,35 +26,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval_sim  # noqa: E402
+from side_by_side import jerk_flash, with_border  # noqa: E402
 
 FPS = 30
-ARM = [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]
-
-
-def jerk_flash(executed: np.ndarray, n: int, thr: float, decay: float = 0.7) -> np.ndarray:
-    """(n+1,) border intensity per video frame: 1 on frames whose action ends a jerk sample above thr,
-    fading by `decay` per frame. Frame t+1 shows the state after action t; a jerk sample i spans actions
-    i..i+3, so it lights frame i+4 (the frame of the jolt itself)."""
-    j = np.linalg.norm(np.diff(executed[:, ARM].astype(np.float64), n=3, axis=0), axis=1) * FPS**3
-    hit = np.zeros(n + 1, dtype=bool)
-    for i in np.flatnonzero(j > thr):
-        if i + 4 <= n:
-            hit[i + 4] = True
-    out, level = np.zeros(n + 1), 0.0
-    for t in range(n + 1):
-        level = 1.0 if hit[t] else level * decay
-        out[t] = level
-    return out
-
-
-def with_border(frame: np.ndarray, level: float, px: int = 14, color=(235, 40, 40)) -> np.ndarray:
-    if level < 0.03:
-        return frame
-    f = frame.astype(np.float32)
-    mask = np.zeros(frame.shape[:2], dtype=bool)
-    mask[:px], mask[-px:], mask[:, :px], mask[:, -px:] = True, True, True, True
-    f[mask] = (1 - level) * f[mask] + level * np.asarray(color, dtype=np.float32)
-    return f.astype(np.uint8)
 
 
 def replay(env, rep, seed: int, executed: np.ndarray, n: int, camera: str, h: int, w: int):
