@@ -11,6 +11,10 @@ Per run it writes outputs/eval/<tag>/:
   summary.json          success rate, latency, smoothness (executed + per-chunk), args
   episode_<k>.npz       chunks (N, H, 14), chunk_frames (N,), executed (T, 14), states (T, 14), latency_ms, infer_ms
   episode_<k>.mp4       (with --save-video) top|left|right camera strip
+  rollout_<k>.npz       (with --save-rollouts, successful episodes only) training data at full quality:
+                        top/left/right (T, H, W, 3) uint8 and state (T, 14), the observation the policy
+                        had BEFORE each action, and action (T, 14), the action executed. The same
+                        alignment as the ABC demos; scripts/self_imitation.py turns them into a dataset.
 
 Usage:
   python scripts/eval_sim.py --tag baseline --num-episodes 10            # against a server on localhost:8000
@@ -89,6 +93,9 @@ class Args:
     tag: str = "run"
     out: Path = REPO / "outputs" / "eval"
     save_video: bool = False
+    save_rollouts: bool = False
+    """Keep every successful episode's raw camera frames, states and actions as rollout_<k>.npz
+    (training data for scripts/self_imitation.py). Renders every step, like --save-video."""
     start_pose: str = "demo"
     """Arm pose every episode starts from. "demo": the mean first state of the training demos (all start
     from one sim pose, std ~0.002 rad). "init_q": abc_sim's default (the real robot's teleop pose),
@@ -252,6 +259,14 @@ def home_actions(start: np.ndarray, home: np.ndarray, steps: int) -> np.ndarray:
     return ((1 - w) * start + w * home).astype(np.float32)
 
 
+def _aligned(rec: dict, rec_state: list, executed: list) -> bool:
+    """Recorded observations must cover every executed action (one per action, plus the final one)."""
+    n = {len(rec[cam]) for cam in CAMERAS} | {len(rec_state)}
+    if min(n) < len(executed):
+        raise RuntimeError(f"rollout recording out of step: {sorted(n)} observations for {len(executed)} actions")
+    return True
+
+
 def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer | None = None):
     obs = reset(env, replay, seed)
     if viewer is not None:
@@ -262,6 +277,9 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
     success, truncated, t = False, False, 0
     prev_chunk, prev_used = None, 0
     attempt_start, retry_frames, success_attempt = 0, [], None
+    record = args.save_rollouts
+    rec = {cam: [obs["images"][cam].transpose(1, 2, 0)] for cam in CAMERAS} if record else None
+    rec_state = [np.asarray(obs["state"], dtype=np.float32)] if record else None
     while t < args.max_steps and not success:
         if (args.retry_after and len(retry_frames) < args.max_retries and executed
                 and t - attempt_start >= args.retry_after):
@@ -298,7 +316,11 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
         for i in range(n):
             last = i == n - 1
             action = blended_action(chunk, i, prev_chunk, prev_used, args.blend_steps, args.blend_grippers)
-            step_obs, _, terminated, truncated, info = env.step(action, render_obs=last or args.save_video)
+            step_obs, _, terminated, truncated, info = env.step(action, render_obs=last or args.save_video or record)
+            if record and step_obs is not None:
+                for cam in CAMERAS:
+                    rec[cam].append(step_obs["images"][cam].transpose(1, 2, 0))
+                rec_state.append(np.asarray(step_obs["state"], dtype=np.float32))
             executed.append(action)
             states.append(np.asarray(env.get_state(), dtype=np.float32))
             if viewer is not None:
@@ -332,6 +354,13 @@ def run_episode(env, replay, policy, args: Args, seed: int, viewer: LiveViewer |
         "frames": frames,
         "retry_frames": np.asarray(retry_frames, dtype=np.int64),
         "success_attempt": success_attempt,
+        "rollout": None if not (record and success and _aligned(rec, rec_state, executed)) else {
+            # row t: what the policy saw before action t, and action t (the observation after the last
+            # action has no action and is dropped)
+            **{cam: np.stack(rec[cam][: len(executed)]) for cam in CAMERAS},
+            "state": np.stack(rec_state[: len(executed)]),
+            "action": np.stack(executed).astype(np.float32),
+        },
     }
 
 
@@ -340,6 +369,8 @@ def main(args: Args) -> None:
 
     if args.blend_steps > args.execute_steps:
         raise SystemExit(f"--blend-steps {args.blend_steps} is more than --execute-steps {args.execute_steps}")
+    if args.save_rollouts and args.retry_after:
+        raise SystemExit("--save-rollouts with --retry-after would record the glides home as behaviour to imitate")
     if args.retry_after and args.retry_after + args.retry_home_steps >= args.max_steps:
         raise SystemExit(f"--retry-after {args.retry_after} + --retry-home-steps {args.retry_home_steps} leaves no "
                          f"time for a second attempt within --max-steps {args.max_steps}")
@@ -377,6 +408,8 @@ def main(args: Args) -> None:
             np.savez_compressed(out / f"episode_{k}.npz", **{key: r[key] for key in
                                 ("chunks", "chunk_frames", "executed", "states", "latency_ms", "infer_ms",
                                  "retry_frames")})
+            if r["rollout"] is not None:
+                np.savez_compressed(out / f"rollout_{k}.npz", **r["rollout"], seed=seed)
             if args.save_video and r["frames"]:
                 import imageio.v2 as imageio
 
